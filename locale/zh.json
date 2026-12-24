@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "FloatNote 浮笺",
+    "description": "每个 DSH 会话独立拥有的浮动便笺工作区：支持 Markdown 笔记、原图保存、拖拽排序、独立子窗口和回收站。"
+  }
+}

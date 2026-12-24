@@ -1,0 +1,4 @@
+- insert:
+    - id: floatnote
+      name: '@local/dsh-floatnote'
+      disabled: false

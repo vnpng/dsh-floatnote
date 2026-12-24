@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "FloatNote",
+    "description": "A per-session floating workspace for Markdown notes and original images, with drag sorting, independent child windows, and a trash folder."
+  }
+}
