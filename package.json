@@ -1,10 +1,13 @@
 {
-  "name": "@local/dsh-floatnote",
-  "version": "1.0.0",
+  "name": "@vnpng/dsh-floatnote",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "FloatNote 浮笺 — a draggable floating workspace for Markdown notes and image snapshots, isolated per DSH session.",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

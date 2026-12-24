@@ -1,12 +1,12 @@
 window.__ModuleLoader__.load({
-  id: '@local/dsh-floatnote',
+  id: '@vnpng/dsh-floatnote',
   factory(require) {
     const React = require('react')
     let ReactDOM = null
     try { ReactDOM = require('react-dom') } catch {}
     const { useState, useEffect, useRef } = React
     const h = React.createElement
-    const PKG = '@local/dsh-floatnote'
+    const PKG = '@vnpng/dsh-floatnote'
     const portal = ReactDOM && typeof ReactDOM.createPortal === 'function'
       ? ReactDOM.createPortal
       : (children) => children
@@ -358,6 +358,77 @@ window.__ModuleLoader__.load({
       })
     }
 
+    function draftKey(sessionId, id) {
+      return `floatnote:draft:${sessionId}:${id}`
+    }
+
+    function writeDraft(sessionId, id, ed) {
+      try {
+        if (typeof localStorage === 'undefined') return false
+        localStorage.setItem(draftKey(sessionId, id), JSON.stringify({
+          title: String(ed.title || ''), body: String(ed.body || ''), savedAt: Date.now(),
+        }))
+        return true
+      } catch { return false }
+    }
+
+    function readDraft(sessionId, id) {
+      try {
+        if (typeof localStorage === 'undefined') return null
+        const raw = localStorage.getItem(draftKey(sessionId, id))
+        if (!raw) return null
+        const draft = JSON.parse(raw)
+        if (!draft || typeof draft.title !== 'string' || typeof draft.body !== 'string') return null
+        return draft
+      } catch { return null }
+    }
+
+    function removeDraft(sessionId, id, title, body) {
+      try {
+        if (typeof localStorage === 'undefined') return
+        if (title !== undefined) {
+          const current = readDraft(sessionId, id)
+          if (current && (current.title !== title || current.body !== body)) return
+        }
+        localStorage.removeItem(draftKey(sessionId, id))
+      } catch {}
+    }
+
+    async function makeThumbnailBlob(file) {
+      const maxSide = 240
+      let source = null
+      let width = 0
+      let height = 0
+      let cleanup = null
+      try {
+        if (typeof createImageBitmap === 'function') {
+          source = await createImageBitmap(file)
+          width = source.width; height = source.height
+          cleanup = () => { if (source && source.close) source.close() }
+        } else {
+          const url = URL.createObjectURL(file)
+          try {
+            source = await new Promise((resolve, reject) => {
+              const image = new Image()
+              image.onload = () => resolve(image)
+              image.onerror = () => reject(new Error('Image decode failed'))
+              image.src = url
+            })
+          } finally { URL.revokeObjectURL(url) }
+          width = source.naturalWidth; height = source.naturalHeight
+        }
+        if (!width || !height || typeof document === 'undefined') return null
+        const scale = Math.min(1, maxSide / Math.max(width, height))
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(width * scale))
+        canvas.height = Math.max(1, Math.round(height * scale))
+        const context = canvas.getContext('2d')
+        if (!context) return null
+        context.drawImage(source, 0, 0, canvas.width, canvas.height)
+        return await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+      } catch { return null } finally { if (cleanup) cleanup() }
+    }
+
     function TimeIcon({ kind }) {
       if (kind === 'created') {
         return h('svg', {
@@ -514,6 +585,51 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    function LazyThumb({ src, title, error, onVisible, onRetry, onAspect, t }) {
+      const ref = useRef(null)
+      const seen = useRef(false)
+      const callbacks = useRef({ onVisible, onAspect })
+      callbacks.current = { onVisible, onAspect }
+      useEffect(() => {
+        const node = ref.current
+        if (!node || seen.current) return undefined
+        if (typeof IntersectionObserver === 'undefined') {
+          seen.current = true
+          callbacks.current.onVisible()
+          return undefined
+        }
+        const observer = new IntersectionObserver((entries) => {
+          if (!entries.some((entry) => entry.isIntersecting)) return
+          seen.current = true
+          observer.disconnect()
+          callbacks.current.onVisible()
+        }, { root: null, rootMargin: '120px' })
+        observer.observe(node)
+        return () => observer.disconnect()
+      }, [])
+      if (src) {
+        return h('div', { ref, className: 'fn-image-wrap' }, h('img', {
+          className: 'fn-image', src, alt: title, draggable: false,
+          onLoad: (event) => {
+            const img = event.currentTarget
+            if (!img.naturalWidth || !img.naturalHeight) return
+            if (callbacks.current.onAspect) callbacks.current.onAspect(img.naturalHeight / img.naturalWidth)
+          },
+        }))
+      }
+      if (error) {
+        return h('div', { ref, className: 'fn-image-wrap fn-image-error' }, [
+          h('span', { key: 'msg' }, '!'),
+          h('button', {
+            key: 'retry', className: 'fn-btn', title: t('retry'),
+            onPointerDown: (event) => event.stopPropagation(),
+            onClick: (event) => { event.stopPropagation(); onRetry() },
+          }, t('retry')),
+        ])
+      }
+      return h('div', { ref, className: 'fn-image-wrap' }, h('span', { className: 'fn-image-placeholder' }, '…'))
+    }
+
     function FloatNoteApp({ sessionId, ready, api }) {
       const [viewport, setViewport] = useState({ w: typeof window === 'undefined' ? 1200 : window.innerWidth, h: typeof window === 'undefined' ? 800 : window.innerHeight })
       const [host, setHost] = useState(null)
@@ -529,6 +645,8 @@ window.__ModuleLoader__.load({
       const [previews, setPreviews] = useState([])
       const [activeChild, setActiveChild] = useState(null)
       const [imageSrcs, setImageSrcs] = useState({})
+      const [imageThumbs, setImageThumbs] = useState({})
+      const [imageErrors, setImageErrors] = useState({})
       const [imageAspects, setImageAspects] = useState({})
       const [dragOver, setDragOver] = useState(false)
       const [menu, setMenu] = useState(null)
@@ -537,9 +655,14 @@ window.__ModuleLoader__.load({
       const editorsRef = useRef([])
       const previewsRef = useRef([])
       const imageSrcsRef = useRef({})
+      const imageThumbsRef = useRef({})
       const snapRef = useRef(null)
+      const sessionIdRef = useRef(sessionId)
+      const mutationSeqRef = useRef(0)
+      const appliedMutationRef = useRef(0)
+      const savePromises = useRef(new Map())
       const deletingIds = useRef(new Set())
-      const loadingImages = useRef(new Set())
+      const loadingImages = useRef(new Map())
       const dragCardId = useRef(null)
       const zRef = useRef(10)
       const initialised = useRef(false)
@@ -562,6 +685,8 @@ window.__ModuleLoader__.load({
       previewsRef.current = previews
       activeChildRef.current = activeChild
       imageSrcsRef.current = imageSrcs
+      imageThumbsRef.current = imageThumbs
+      sessionIdRef.current = sessionId
       snapRef.current = snap
       winRef.current = win
       fabRef.current = fab
@@ -577,9 +702,9 @@ window.__ModuleLoader__.load({
         noticeTimer.current = setTimeout(() => setNotice(''), 3500)
       }
 
-      async function rpc(req) {
+      async function rpcFor(targetSession, req) {
         await ready
-        const result = await api.rpc(JSON.stringify({ ...req, sessionId }))
+        const result = await api.rpc(JSON.stringify({ ...req, sessionId: targetSession }))
         if (!result || !result.ok) throw new Error((result && result.error && result.error.message) || 'FloatNote host unavailable')
         let envelope
         try { envelope = JSON.parse(result.value) } catch { throw new Error('Invalid FloatNote response') }
@@ -587,11 +712,23 @@ window.__ModuleLoader__.load({
         return envelope.data
       }
 
-      async function mutate(req) {
-        const data = await rpc(req)
-        snapRef.current = data
-        setSnap(data)
+      function rpc(req) {
+        return rpcFor(sessionId, req)
+      }
+
+      async function requestMutation(targetSession, req) {
+        const guard = ++mutationSeqRef.current
+        const data = await rpcFor(targetSession, req)
+        if (sessionIdRef.current === targetSession && guard >= appliedMutationRef.current) {
+          appliedMutationRef.current = guard
+          snapRef.current = data
+          setSnap(data)
+        }
         return data
+      }
+
+      function mutate(req) {
+        return requestMutation(sessionId, req)
       }
 
       function applySnapshotData(data) {
@@ -620,7 +757,7 @@ window.__ModuleLoader__.load({
         // has it in ctx.sessions. Retry that narrow window instead of flashing an error.
         for (let attempt = 0; attempt < 12; attempt += 1) {
           try {
-            const data = await rpc({ op: 'snapshot' })
+            const data = await rpcFor(sessionId, { op: 'snapshot' })
             if (seq !== loadSeqRef.current) return
             applySnapshotData(data)
             return
@@ -754,34 +891,43 @@ window.__ModuleLoader__.load({
         setPreviews([])
         deactivateChild()
         setImageSrcs({})
+        setImageThumbs({})
+        setImageErrors({})
+        setImageAspects({})
         setSelectedId(null)
         setMenu(null)
         loadSnapshot()
-        return () => { loadSeqRef.current += 1 }
-      }, [sessionId])
-
-      useEffect(() => {
-        if (!snap) return
-        let cancelled = false
-        for (const item of snap.items) {
-          if (item.type !== 'image' || imageSrcsRef.current[item.id] || loadingImages.current.has(item.id)) continue
-          loadingImages.current.add(item.id)
-          rpc({ op: 'getImage', id: item.id }).then((data) => {
-            if (cancelled) return
-            if (data && data.dataUrl) setImageSrcs((prev) => ({ ...prev, [item.id]: data.dataUrl }))
-          }).catch((err) => {
-            if (!cancelled) notify(String(err && err.message ? err.message : err))
-          }).finally(() => { loadingImages.current.delete(item.id) })
+        return () => {
+          flushDirtySession(sessionId)
+          loadSeqRef.current += 1
         }
-        return () => { cancelled = true }
-      }, [snap])
+      }, [sessionId])
 
       useEffect(() => {
         const dirty = editors.filter((ed) => ed.dirty && !deletingIds.current.has(ed.id))
         if (!dirty.length) return undefined
-        const timers = dirty.map((ed) => setTimeout(() => saveEditorRef.current(ed.id), 1200))
+        const timers = dirty.map((ed) => setTimeout(() => saveEditorFor(sessionId, ed.id), 1200))
         return () => timers.forEach((timer) => clearTimeout(timer))
-      }, [editors])
+      }, [editors, sessionId])
+
+      useEffect(() => {
+        const dirty = editors.filter((ed) => ed.dirty && !deletingIds.current.has(ed.id))
+        if (!dirty.length) return undefined
+        const timer = setTimeout(() => {
+          for (const ed of dirty) writeDraft(sessionId, ed.id, ed)
+        }, 350)
+        return () => clearTimeout(timer)
+      }, [editors, sessionId])
+
+      useEffect(() => {
+        const flushDrafts = () => flushDirtySession(sessionId)
+        window.addEventListener('beforeunload', flushDrafts)
+        window.addEventListener('pagehide', flushDrafts)
+        return () => {
+          window.removeEventListener('beforeunload', flushDrafts)
+          window.removeEventListener('pagehide', flushDrafts)
+        }
+      }, [sessionId])
 
       useEffect(() => {
         if (!open) return undefined
@@ -961,28 +1107,85 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function openNote(item) {
-        if (editorsRef.current.some((ed) => ed.id === item.id)) { frontEditor(item.id); return }
+      function openEditorItem(item, title, body, dirty) {
         const saved = (snapRef.current && snapRef.current.settings && snapRef.current.settings.itemSizes || {})[item.id]
         const w = saved && Number(saved.w) > 0 ? Number(saved.w) : DEFAULT_NOTE_W
         const h = saved && Number(saved.h) > 0 ? Number(saved.h) : DEFAULT_NOTE_H
         setEditors((list) => {
+          if (list.some((ed) => ed.id === item.id)) return list
           const pos = childPosition(list.length + previewsRef.current.length, w, h)
           const rect = clampChild({ x: pos.x, y: pos.y, w, h }, vw, vh)
-          return [...list, { id: item.id, title: item.title, body: item.body || '', ...rect, dirty: false, z: ++zRef.current }]
+          return [...list, { id: item.id, title, body, ...rect, dirty, z: ++zRef.current }]
         })
         activateChild('editor', item.id)
       }
 
+      async function openNote(item, prefetched) {
+        if (editorsRef.current.some((ed) => ed.id === item.id)) { frontEditor(item.id); return }
+        const targetSession = sessionIdRef.current
+        const draft = readDraft(targetSession, item.id)
+        if (draft) {
+          openEditorItem(item, draft.title, draft.body, true)
+          return
+        }
+        if (prefetched) {
+          openEditorItem(item, prefetched.title !== undefined ? prefetched.title : item.title, prefetched.body || '', false)
+          return
+        }
+        try {
+          const data = await rpcFor(targetSession, { op: 'getNote', id: item.id })
+          if (sessionIdRef.current !== targetSession) return
+          openEditorItem(item, data && data.title !== undefined ? data.title : item.title, data && data.body ? data.body : '', false)
+        } catch (err) {
+          if (sessionIdRef.current === targetSession) notify(t('openFailed') + String(err && err.message ? err.message : err))
+        }
+      }
+
+      async function loadImage(id, variant = 'full', force = false) {
+        const targetSession = sessionIdRef.current
+        const key = `${targetSession}:${variant}:${id}`
+        if (!force) {
+          const cached = variant === 'thumbnail' ? imageThumbsRef.current[id] : imageSrcsRef.current[id]
+          if (cached) return cached
+          const pending = loadingImages.current.get(key)
+          if (pending) return pending
+        }
+        let promise
+        promise = (async () => {
+          try {
+            const data = await rpcFor(targetSession, { op: 'getImage', id, variant })
+            if (!data || !data.dataUrl) throw new Error('Empty image response')
+            if (sessionIdRef.current === targetSession) {
+              if (variant === 'thumbnail') setImageThumbs((prev) => ({ ...prev, [id]: data.dataUrl }))
+              else setImageSrcs((prev) => ({ ...prev, [id]: data.dataUrl }))
+              setImageErrors((prev) => {
+                if (!(id in prev)) return prev
+                const next = { ...prev }
+                delete next[id]
+                return next
+              })
+            }
+            return data.dataUrl
+          } catch (err) {
+            if (sessionIdRef.current === targetSession) {
+              setImageErrors((prev) => ({ ...prev, [id]: String(err && err.message ? err.message : err) }))
+            }
+            throw err
+          } finally {
+            if (loadingImages.current.get(key) === promise) loadingImages.current.delete(key)
+          }
+        })()
+        loadingImages.current.set(key, promise)
+        return promise
+      }
+
       async function openImage(item) {
         if (previewsRef.current.some((p) => p.id === item.id)) { frontPreview(item.id); return }
+        const targetSession = sessionIdRef.current
         try {
           let src = imageSrcsRef.current[item.id]
-          if (!src) {
-            const data = await rpc({ op: 'getImage', id: item.id })
-            src = data.dataUrl
-            setImageSrcs((prev) => ({ ...prev, [item.id]: src }))
-          }
+          if (!src) src = await loadImage(item.id, 'full')
+          if (sessionIdRef.current !== targetSession) return
           if (previewsRef.current.some((p) => p.id === item.id)) { frontPreview(item.id); return }
           const saved = (snapRef.current && snapRef.current.settings && snapRef.current.settings.itemSizes || {})[item.id]
           const w = saved && Number(saved.w) > 0 ? Number(saved.w) : DEFAULT_IMAGE_W
@@ -1000,28 +1203,77 @@ window.__ModuleLoader__.load({
         setEditors((list) => list.map((ed) => ed.id === id ? { ...ed, ...patch } : ed))
       }
 
-      async function saveEditor(id) {
-        const ed = editorsRef.current.find((candidate) => candidate.id === id)
-        if (!ed || !ed.dirty || deletingIds.current.has(id)) return
-        const title = ed.title
-        const body = ed.body
-        try {
-          await mutate({ op: 'saveNote', id, title, body })
-          setEditors((list) => list.map((candidate) => {
-            if (candidate.id !== id) return candidate
-            const changed = candidate.title !== title || candidate.body !== body
-            return { ...candidate, dirty: changed ? candidate.dirty : false }
-          }))
-        } catch (err) {
-          notify(t('saveFailed') + String(err && err.message ? err.message : err))
-        }
+      async function saveEditorFor(targetSession, id, edOverride) {
+        const key = `${targetSession}:${id}`
+        const previous = savePromises.current.get(key)
+        let promise
+        promise = (async () => {
+          if (previous) {
+            try { await previous } catch {}
+          }
+          const source = (sessionIdRef.current === targetSession
+            ? editorsRef.current.find((candidate) => candidate.id === id)
+            : null) || edOverride
+          if (!source || !source.dirty || deletingIds.current.has(id)) return true
+          const title = String(source.title || '')
+          const body = String(source.body || '')
+          writeDraft(targetSession, id, { ...source, title, body })
+          try {
+            await requestMutation(targetSession, { op: 'saveNote', id, title, body })
+            removeDraft(targetSession, id, title, body)
+            if (sessionIdRef.current === targetSession) {
+              setEditors((list) => list.map((candidate) => {
+                if (candidate.id !== id) return candidate
+                const changed = candidate.title !== title || candidate.body !== body
+                return changed ? candidate : { ...candidate, dirty: false }
+              }))
+            }
+            return true
+          } catch (err) {
+            if (sessionIdRef.current === targetSession) {
+              notify(t('saveFailed') + String(err && err.message ? err.message : err))
+            }
+            return false
+          }
+        })()
+        savePromises.current.set(key, promise)
+        promise.finally(() => {
+          if (savePromises.current.get(key) === promise) savePromises.current.delete(key)
+        })
+        return promise
+      }
+
+      function saveEditor(id) {
+        return saveEditorFor(sessionIdRef.current, id)
       }
       const saveEditorRef = useRef(saveEditor)
       saveEditorRef.current = saveEditor
 
+      function flushDirtySession(targetSession) {
+        const dirty = editorsRef.current.filter((ed) => ed.dirty && !deletingIds.current.has(ed.id))
+        for (const ed of dirty) {
+          writeDraft(targetSession, ed.id, ed)
+          saveEditorFor(targetSession, ed.id, ed).catch(() => {})
+        }
+      }
+
       async function closeEditor(id) {
-        const ed = editorsRef.current.find((candidate) => candidate.id === id)
-        if (ed && ed.dirty) await saveEditorRef.current(id)
+        const targetSession = sessionIdRef.current
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const ed = editorsRef.current.find((candidate) => candidate.id === id)
+          if (!ed) {
+            if (sessionIdRef.current === targetSession) deactivateChildIf('editor', id)
+            return
+          }
+          if (!ed.dirty) break
+          const saved = await saveEditorFor(targetSession, id)
+          if (!saved) return
+          if (sessionIdRef.current !== targetSession) return
+          const again = editorsRef.current.find((candidate) => candidate.id === id)
+          if (!again || !again.dirty) break
+          if (attempt === 2) return
+        }
+        if (sessionIdRef.current !== targetSession) return
         setEditors((list) => list.filter((candidate) => candidate.id !== id))
         deactivateChildIf('editor', id)
       }
@@ -1038,7 +1290,10 @@ window.__ModuleLoader__.load({
         for (const file of list) {
           try {
             const dataBase64 = await fileToBase64(file)
-            await mutate({ op: 'addImage', name: file.name || 'image', mime: file.type, dataBase64 })
+            let thumbnailBase64
+            const thumb = await makeThumbnailBlob(file)
+            if (thumb) thumbnailBase64 = await fileToBase64(thumb)
+            await mutate({ op: 'addImage', name: file.name || 'image', mime: file.type, dataBase64, thumbnailBase64 })
             added += 1
           } catch (err) {
             notify(String(err && err.message ? err.message : err))
@@ -1053,11 +1308,7 @@ window.__ModuleLoader__.load({
       async function copyImage(id) {
         let src = imageSrcsRef.current[id]
         try {
-          if (!src) {
-            const data = await rpc({ op: 'getImage', id })
-            src = data.dataUrl
-            setImageSrcs((prev) => ({ ...prev, [id]: src }))
-          }
+          if (!src) src = await loadImage(id, 'full')
           const blob = await dataUrlToBlob(src)
           const png = await blobToPng(blob)
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
@@ -1138,8 +1389,13 @@ window.__ModuleLoader__.load({
       async function copyMarkdown(item) {
         try {
           const editor = editorsRef.current.find((candidate) => candidate.id === item.id)
-          const title = editor ? editor.title : item.title
-          const body = editor ? editor.body : (item.body || '')
+          let title = editor ? editor.title : item.title
+          let body = editor ? editor.body : null
+          if (body === null) {
+            const data = await rpcFor(sessionIdRef.current, { op: 'getNote', id: item.id })
+            title = data && data.title !== undefined ? data.title : title
+            body = data && data.body ? data.body : ''
+          }
           await writeClipboardText(`${title ? `# ${title}\n\n` : ''}${body}`)
           notify(t('copied'))
         } catch { notify(t('copyFailed')) }
@@ -1172,6 +1428,9 @@ window.__ModuleLoader__.load({
           deactivateChildIf('editor', item.id)
           deactivateChildIf('preview', item.id)
           setImageSrcs((prev) => { const next = { ...prev }; delete next[item.id]; return next })
+          setImageThumbs((prev) => { const next = { ...prev }; delete next[item.id]; return next })
+          setImageErrors((prev) => { const next = { ...prev }; delete next[item.id]; return next })
+          removeDraft(sessionIdRef.current, item.id)
           if (selectedId === item.id) setSelectedId(null)
           notify(t('deleted'))
         } catch (err) { notify(String(err && err.message ? err.message : err)) }
@@ -1300,7 +1559,7 @@ window.__ModuleLoader__.load({
 
       const renderCard = (item) => {
         const isImage = item.type === 'image'
-        const src = isImage ? imageSrcs[item.id] : null
+        const thumb = isImage ? imageThumbs[item.id] : null
         return h('div', {
           key: item.id,
           className: `fn-card ${selectedId === item.id ? 'is-selected' : ''}`,
@@ -1349,18 +1608,17 @@ window.__ModuleLoader__.load({
             }, '⋯'),
           ]),
           isImage
-            ? h('div', { key: 'image', className: 'fn-image-wrap' }, src
-                ? h('img', {
-                    className: 'fn-image', src, alt: item.title, draggable: false,
-                    onLoad: (event) => {
-                      const img = event.currentTarget
-                      if (!img.naturalWidth || !img.naturalHeight) return
-                      const aspect = img.naturalHeight / img.naturalWidth
-                      setImageAspects((prev) => prev[item.id] === aspect ? prev : { ...prev, [item.id]: aspect })
-                    },
-                  })
-                : h('div', { className: 'fn-image-placeholder' }, '…'))
-            : h('div', { key: 'body', className: 'fn-card-body' }, item.body || ''),
+            ? h(LazyThumb, {
+                key: 'image',
+                src: thumb,
+                title: item.title,
+                error: imageErrors[item.id],
+                t,
+                onVisible: () => { loadImage(item.id, 'thumbnail').catch(() => {}) },
+                onRetry: () => { loadImage(item.id, 'thumbnail', true).catch(() => {}) },
+                onAspect: (aspect) => setImageAspects((prev) => prev[item.id] === aspect ? prev : { ...prev, [item.id]: aspect }),
+              })
+            : h('div', { key: 'body', className: 'fn-card-body' }, item.excerpt || item.body || ''),
           h(TimeInfo, { key: 'meta', className: 'fn-times fn-meta', createdAt: item.createdAt, updatedAt: item.updatedAt, t }),
         ])
       }
@@ -1376,7 +1634,7 @@ window.__ModuleLoader__.load({
           const imageHeight = aspect ? Math.min(340, (CARD_WIDTH - 22) * aspect) : 180
           return imageHeight + 86
         }
-        const text = item.body || ''
+        const text = item.excerpt || item.body || ''
         return 84 + Math.min(4, Math.max(1, Math.ceil(text.length / 18))) * 18
       }
       for (const item of items) {
@@ -1584,10 +1842,12 @@ window.__ModuleLoader__.load({
       )
 
       function createNote() {
+        const targetSession = sessionIdRef.current
         const before = new Set(((snapRef.current && snapRef.current.items) || []).map((item) => item.id))
         mutate({ op: 'createNote', title: t('untitled'), body: '' }).then((next) => {
+          if (sessionIdRef.current !== targetSession) return
           const created = next.items.find((item) => item.type === 'note' && !before.has(item.id))
-          if (created) openNote(created)
+          if (created) openNote(created, { title: created.title, body: '' })
         }).catch((err) => notify(String(err && err.message ? err.message : err)))
       }
     }
@@ -1685,7 +1945,8 @@ window.__ModuleLoader__.load({
 .fn-card-more:hover{background:var(--dsw-alias-interactive-bg-hover,#eef1f4)}
 .fn-image-wrap{width:100%;border-radius:8px;overflow:hidden;background:var(--dsw-alias-bg-layer-1,#fff);min-height:44px;display:flex;align-items:center;justify-content:center}
 .fn-image{display:block;width:100%;height:auto;max-height:340px;object-fit:contain}
-.fn-image-placeholder{padding:18px;color:var(--dsw-alias-label-tertiary,#8c959f);font-size:12px}
+        .fn-image-placeholder{padding:18px;color:var(--dsw-alias-label-tertiary,#8c959f);font-size:12px}
+        .fn-image-error{gap:6px;color:var(--dsw-alias-label-tertiary,#8c959f);font-size:12px}
 .fn-card-body{margin-top:2px;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap;word-break:break-word;max-height:calc(4 * 1.45em);font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dsw-alias-label-secondary,#57606a);user-select:text}
 .fn-meta{display:flex;flex-direction:column;align-items:flex-start;gap:3px;margin-top:8px;padding-top:6px;border-top:1px solid var(--dsw-alias-border-l3,#e5e7eb);font-size:11px;color:var(--dsw-alias-label-tertiary,#8c959f)}
 .fn-times{min-width:0}
