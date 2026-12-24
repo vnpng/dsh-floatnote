@@ -24,6 +24,7 @@ window.__ModuleLoader__.load({
         pasteReject: '剪贴板里含有文字或非图片内容；一次只能粘贴纯图片。', copied: '已复制', copyFailed: '复制失败', imported: '已添加图片',
         deleted: '已移入回收站', loadError: '无法读取浮笺数据：', retry: '重试', closeEditor: '关闭编辑器', closePreview: '关闭预览', unsaved: '未保存',
         renamePrompt: '输入新的图片文件名（扩展名保持不变）', emptyTrashDone: '回收站已清空', missing: '文件缺失', saveFailed: '保存失败：',
+        draftSaveFailed: '本地草稿保存失败，请检查浏览器存储空间；当前编辑内容仍保留在窗口中。', draftRestored: '已恢复未保存的编辑内容',
         pinOn: '已置顶', pinOff: '已取消置顶', settingsTitle: '浮笺设置', openFolderFailed: '无法打开目录：', openFailed: '无法打开：', more: '更多',
         createdTime: '创建时间', modifiedTime: '最后修改时间',
       },
@@ -38,6 +39,7 @@ window.__ModuleLoader__.load({
         pasteReject: 'The clipboard contains text or non-image content; paste image-only content.', copied: 'Copied', copyFailed: 'Copy failed', imported: 'image(s) added',
         deleted: 'Moved to trash', loadError: 'Could not load FloatNote data: ', retry: 'Retry', closeEditor: 'Close editor', closePreview: 'Close preview', unsaved: 'Unsaved',
         renamePrompt: 'New image file name (extension stays the same)', emptyTrashDone: 'Trash emptied', missing: 'file missing', saveFailed: 'Save failed: ',
+        draftSaveFailed: 'Could not save the local draft. Check browser storage; your edits remain open in the editor.', draftRestored: 'Restored unsaved edits',
         pinOn: 'Pinned', pinOff: 'Unpinned', settingsTitle: 'FloatNote settings', openFolderFailed: 'Could not open folder: ', openFailed: 'Could not open: ', more: 'More',
         createdTime: 'Created', modifiedTime: 'Modified',
       },
@@ -661,6 +663,8 @@ window.__ModuleLoader__.load({
       const mutationSeqRef = useRef(0)
       const appliedMutationRef = useRef(0)
       const savePromises = useRef(new Map())
+      const draftNotifiedRef = useRef(new Set())
+      const emergencyEditsRef = useRef(new Map())
       const deletingIds = useRef(new Set())
       const loadingImages = useRef(new Map())
       const dragCardId = useRef(null)
@@ -700,6 +704,41 @@ window.__ModuleLoader__.load({
         setNotice(message)
         if (noticeTimer.current) clearTimeout(noticeTimer.current)
         noticeTimer.current = setTimeout(() => setNotice(''), 3500)
+      }
+
+      function persistDraft(targetSession, id, ed) {
+        const key = draftKey(targetSession, id)
+        const saved = writeDraft(targetSession, id, ed)
+        if (saved) {
+          draftNotifiedRef.current.delete(key)
+          const emergency = emergencyEditsRef.current.get(key)
+          if (emergency && emergency.title === String(ed.title || '') && emergency.body === String(ed.body || '')) {
+            emergencyEditsRef.current.delete(key)
+          }
+        }
+        return saved
+      }
+
+      function notifyDraftFailure(targetSession, id) {
+        const key = draftKey(targetSession, id)
+        if (draftNotifiedRef.current.has(key)) return
+        draftNotifiedRef.current.add(key)
+        notify(t('draftSaveFailed'))
+      }
+
+      function rememberEmergencyEdit(targetSession, id, ed) {
+        const key = draftKey(targetSession, id)
+        const existing = emergencyEditsRef.current.get(key)
+        const rev = Number(ed.rev) || 0
+        const title = String(ed.title || '')
+        const body = String(ed.body || '')
+        const current = sessionIdRef.current === targetSession ? editorsRef.current.find((candidate) => candidate.id === id) : null
+        if (current && (Number(current.rev) || 0) > rev) return
+        if (existing && (Number(existing.rev) || 0) > rev) return
+        if (existing && (Number(existing.rev) || 0) === rev && (existing.title !== title || existing.body !== body)) return
+        emergencyEditsRef.current.set(key, {
+          title, body, rev, dirty: true,
+        })
       }
 
       async function rpcFor(targetSession, req) {
@@ -914,7 +953,9 @@ window.__ModuleLoader__.load({
         const dirty = editors.filter((ed) => ed.dirty && !deletingIds.current.has(ed.id))
         if (!dirty.length) return undefined
         const timer = setTimeout(() => {
-          for (const ed of dirty) writeDraft(sessionId, ed.id, ed)
+          for (const ed of dirty) {
+            if (!persistDraft(sessionId, ed.id, ed)) notifyDraftFailure(sessionId, ed.id)
+          }
         }, 350)
         return () => clearTimeout(timer)
       }, [editors, sessionId])
@@ -1107,7 +1148,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function openEditorItem(item, title, body, dirty) {
+      function openEditorItem(item, title, body, dirty, rev = 0) {
         const saved = (snapRef.current && snapRef.current.settings && snapRef.current.settings.itemSizes || {})[item.id]
         const w = saved && Number(saved.w) > 0 ? Number(saved.w) : DEFAULT_NOTE_W
         const h = saved && Number(saved.h) > 0 ? Number(saved.h) : DEFAULT_NOTE_H
@@ -1115,7 +1156,7 @@ window.__ModuleLoader__.load({
           if (list.some((ed) => ed.id === item.id)) return list
           const pos = childPosition(list.length + previewsRef.current.length, w, h)
           const rect = clampChild({ x: pos.x, y: pos.y, w, h }, vw, vh)
-          return [...list, { id: item.id, title, body, ...rect, dirty, z: ++zRef.current }]
+          return [...list, { id: item.id, title, body, ...rect, dirty, rev, z: ++zRef.current }]
         })
         activateChild('editor', item.id)
       }
@@ -1123,6 +1164,13 @@ window.__ModuleLoader__.load({
       async function openNote(item, prefetched) {
         if (editorsRef.current.some((ed) => ed.id === item.id)) { frontEditor(item.id); return }
         const targetSession = sessionIdRef.current
+        const emergency = emergencyEditsRef.current.get(draftKey(targetSession, item.id))
+        if (emergency) {
+          emergencyEditsRef.current.delete(draftKey(targetSession, item.id))
+          openEditorItem(item, emergency.title, emergency.body, true, Number(emergency.rev) || 0)
+          notify(t('draftRestored'))
+          return
+        }
         const draft = readDraft(targetSession, item.id)
         if (draft) {
           openEditorItem(item, draft.title, draft.body, true)
@@ -1200,7 +1248,10 @@ window.__ModuleLoader__.load({
       }
 
       function updateEditor(id, patch) {
-        setEditors((list) => list.map((ed) => ed.id === id ? { ...ed, ...patch } : ed))
+        const contentChanged = Object.prototype.hasOwnProperty.call(patch, 'title') || Object.prototype.hasOwnProperty.call(patch, 'body')
+        setEditors((list) => list.map((ed) => ed.id === id
+          ? { ...ed, ...patch, ...(contentChanged ? { rev: (Number(ed.rev) || 0) + 1 } : {}) }
+          : ed))
       }
 
       async function saveEditorFor(targetSession, id, edOverride) {
@@ -1217,10 +1268,17 @@ window.__ModuleLoader__.load({
           if (!source || !source.dirty || deletingIds.current.has(id)) return true
           const title = String(source.title || '')
           const body = String(source.body || '')
-          writeDraft(targetSession, id, { ...source, title, body })
+          const rev = Number(source.rev) || 0
+          const draftSaved = persistDraft(targetSession, id, { ...source, title, body, rev })
           try {
             await requestMutation(targetSession, { op: 'saveNote', id, title, body })
             removeDraft(targetSession, id, title, body)
+            const emergencyKey = draftKey(targetSession, id)
+            const emergency = emergencyEditsRef.current.get(emergencyKey)
+            if (emergency && emergency.title === title && emergency.body === body) {
+              emergencyEditsRef.current.delete(emergencyKey)
+            }
+            draftNotifiedRef.current.delete(draftKey(targetSession, id))
             if (sessionIdRef.current === targetSession) {
               setEditors((list) => list.map((candidate) => {
                 if (candidate.id !== id) return candidate
@@ -1228,10 +1286,16 @@ window.__ModuleLoader__.load({
                 return changed ? candidate : { ...candidate, dirty: false }
               }))
             }
+            if (!draftSaved) notify(t('saved'))
             return true
           } catch (err) {
-            if (sessionIdRef.current === targetSession) {
-              notify(t('saveFailed') + String(err && err.message ? err.message : err))
+            const message = String(err && err.message ? err.message : err)
+            if (!draftSaved) {
+              rememberEmergencyEdit(targetSession, id, { ...source, title, body, rev })
+              draftNotifiedRef.current.add(draftKey(targetSession, id))
+              notify(t('saveFailed') + message + ' · ' + t('draftSaveFailed'))
+            } else {
+              notify(t('saveFailed') + message)
             }
             return false
           }
@@ -1252,7 +1316,10 @@ window.__ModuleLoader__.load({
       function flushDirtySession(targetSession) {
         const dirty = editorsRef.current.filter((ed) => ed.dirty && !deletingIds.current.has(ed.id))
         for (const ed of dirty) {
-          writeDraft(targetSession, ed.id, ed)
+          if (!persistDraft(targetSession, ed.id, ed)) {
+            rememberEmergencyEdit(targetSession, ed.id, ed)
+            notifyDraftFailure(targetSession, ed.id)
+          }
           saveEditorFor(targetSession, ed.id, ed).catch(() => {})
         }
       }
@@ -1431,6 +1498,8 @@ window.__ModuleLoader__.load({
           setImageThumbs((prev) => { const next = { ...prev }; delete next[item.id]; return next })
           setImageErrors((prev) => { const next = { ...prev }; delete next[item.id]; return next })
           removeDraft(sessionIdRef.current, item.id)
+          emergencyEditsRef.current.delete(draftKey(sessionIdRef.current, item.id))
+          draftNotifiedRef.current.delete(draftKey(sessionIdRef.current, item.id))
           if (selectedId === item.id) setSelectedId(null)
           notify(t('deleted'))
         } catch (err) { notify(String(err && err.message ? err.message : err)) }
